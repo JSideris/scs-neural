@@ -140,6 +140,55 @@ export default class NeuralNetwork {
     } else {
       throw new Error("Either layers or layerSizes must be provided.");
     }
+
+    // Honor last-layer config.activation when outputActivationType was left at default
+    const lastConfig = this.layers[this.layers.length - 1]?.config as { activation?: ActivationType } | undefined;
+    if (props.outputActivationType === undefined && lastConfig?.activation !== undefined) {
+      this.outputActivationType = lastConfig.activation;
+    }
+  }
+
+  /** Activation used in forward/backward for a layer. Flatten/MaxPool are identity (LINEAR). */
+  private getLayerActivationType(layerIndex: number): ActivationType {
+    const layer = this.layers[layerIndex];
+    if (layer.type === LayerType.FLATTEN || layer.type === LayerType.MAXPOOL2D) {
+      return ActivationType.LINEAR;
+    }
+    const configAct = (layer.config as { activation?: ActivationType }).activation;
+    if (layerIndex === this.layers.length - 1) {
+      return configAct ?? this.outputActivationType;
+    }
+    return configAct ?? this.hiddenActivationType;
+  }
+
+  /** Re-sample weights/biases in-place (for fresh pretraining runs without rebuilding GPU resources). */
+  async resetParameters(initializationMethod: "uniform" | "xavier" | "he" | "zero" = "xavier") {
+    if (!this.isInitialized) throw new Error("NeuralNetwork not initialized.");
+
+    for (let i = 1; i < this.layers.length; i++) {
+      const layer = this.layers[i];
+      const prevLayer = this.layers[i - 1];
+      const buffers = this.layerBuffers[i];
+      if (!buffers.weights || !buffers.biases) continue;
+
+      if (layer.type === LayerType.DENSE) {
+        const fanIn = prevLayer.size;
+        const fanOut = layer.size;
+        await buffers.weights.write(this.getInitData(initializationMethod, fanIn, fanOut, fanIn * fanOut));
+        await buffers.biases.write(
+          this.getInitData(initializationMethod === "zero" ? "zero" : "uniform", 1, fanOut, fanOut)
+        );
+      } else if (layer.type === LayerType.CONV2D) {
+        const config = layer.config as { kernelSize: number; filters: number };
+        const inChannels = prevLayer.shape[2];
+        const fanIn = config.kernelSize * config.kernelSize * inChannels;
+        const fanOut = config.filters;
+        await buffers.weights.write(this.getInitData(initializationMethod, fanIn, fanOut, fanIn * fanOut));
+        await buffers.biases.write(
+          this.getInitData(initializationMethod === "zero" ? "zero" : "uniform", 1, fanOut, fanOut)
+        );
+      }
+    }
   }
 
   private parseLayers(configs: LayerConfig[]) {
@@ -1141,7 +1190,7 @@ export default class NeuralNetwork {
     for (let i = 1; i < this.layers.length; i++) {
       const layer = this.layers[i];
       const prevLayer = this.layers[i - 1];
-      const activationType = i === this.layers.length - 1 ? this.outputActivationType : (layer.config as any).activation ?? this.hiddenActivationType;
+      const activationType = this.getLayerActivationType(i);
 
       if (layer.type === LayerType.DENSE) {
         this.forwardPassParamsBuffer.write(new Uint32Array([batchSize, prevLayer.size, layer.size, activationType]));
@@ -1245,7 +1294,8 @@ export default class NeuralNetwork {
     for (let i = this.layers.length - 1; i >= 1; i--) {
       const layer = this.layers[i];
       const prevLayer = this.layers[i - 1];
-      const activationType = i === this.layers.length - 1 ? this.outputActivationType : (layer.config as any).activation ?? this.hiddenActivationType;
+      // Flatten/MaxPool use LINEAR so prepareDelta is identity (their z buffers are never written).
+      const activationType = this.getLayerActivationType(i);
 
       // Fixed buffer assignment for simplicity: 
       // Buffer A (errorGradientsABuffer) always holds weighted sums
@@ -1375,7 +1425,7 @@ export default class NeuralNetwork {
   }
 
   private async lossPass() {
-    const isSoftmax = this.outputActivationType === ActivationType.SOFTMAX;
+    const isSoftmax = this.getLayerActivationType(this.layers.length - 1) === ActivationType.SOFTMAX;
     const lossType = isSoftmax ? 1 : 0; // 1 for Cross-Entropy, 0 for MSE
     
     await this.lossParamsBuffer.write(new Uint32Array([this.trainingBatchSize, this.outputSize, lossType, 0, LOSS_MULTIPLIER]));
@@ -1387,24 +1437,55 @@ export default class NeuralNetwork {
     return ((await this.totalBatchLossBuffer.read()) as Uint32Array)[0];
   }
 
+  private async snapshotParameters(): Promise<{ weights: (Float32Array | null)[]; biases: (Float32Array | null)[] }> {
+    const weights: (Float32Array | null)[] = [];
+    const biases: (Float32Array | null)[] = [];
+    for (let i = 0; i < this.layers.length; i++) {
+      const buffer = this.layerBuffers[i];
+      weights.push(buffer?.weights ? new Float32Array(await buffer.weights.read()) : null);
+      biases.push(buffer?.biases ? new Float32Array(await buffer.biases.read()) : null);
+    }
+    return { weights, biases };
+  }
+
+  private async restoreParameters(snapshot: { weights: (Float32Array | null)[]; biases: (Float32Array | null)[] }) {
+    for (let i = 0; i < this.layers.length; i++) {
+      const buffer = this.layerBuffers[i];
+      if (buffer?.weights && snapshot.weights[i]) {
+        await buffer.weights.write(snapshot.weights[i]!);
+      }
+      if (buffer?.biases && snapshot.biases[i]) {
+        await buffer.biases.write(snapshot.biases[i]!);
+      }
+    }
+  }
+
   async train(props: TrainOptions) {
     if (!this.isInitialized) throw new Error("NeuralNetwork not initialized.");
     const learningRate = props.learningRate ?? 0.01;
-    const epochs = props.epochs ?? 1;
+    const maxEpochs = props.epochs ?? 1;
+    const patience = props.earlyStoppingPatience;
+    const minDelta = props.earlyStoppingMinDelta ?? 1e-4;
+    const trackLoss = !!props.progressCallback || patience !== undefined;
 
-    for (let epoch = 0; epoch < epochs; epoch++) {
+    let bestLoss = Infinity;
+    let epochsWithoutImprovement = 0;
+    let bestSnapshot: { weights: (Float32Array | null)[]; biases: (Float32Array | null)[] } | null = null;
+
+    for (let epoch = 0; epoch < maxEpochs; epoch++) {
       const numSamples = props.inputActivations.length;
       let epochLoss = 0;
+      let batchesProcessed = 0;
       const indices = Array.from({ length: numSamples }, (_, i) => i).sort(() => Math.random() - 0.5);
 
       for (let batchStart = 0; batchStart < numSamples; batchStart += this.trainingBatchSize) {
-        if (batchStart + this.trainingBatchSize > numSamples) continue;
-
+        const batchCount = Math.min(this.trainingBatchSize, numSamples - batchStart);
         const batchInputs = new Float32Array(this.trainingBatchSize * this.inputSize);
         const batchTargets = new Float32Array(this.trainingBatchSize * this.outputSize);
 
+        // Pad a short final batch by repeating the last sample so GPU kernels keep a fixed batch size.
         for (let i = 0; i < this.trainingBatchSize; i++) {
-          const idx = indices[batchStart + i];
+          const idx = indices[batchStart + Math.min(i, batchCount - 1)];
           batchInputs.set(props.inputActivations[idx], i * this.inputSize);
           batchTargets.set(props.targetActivations[idx], i * this.outputSize);
         }
@@ -1412,11 +1493,31 @@ export default class NeuralNetwork {
         await this.targetsBuffer.write(batchTargets);
         await this.forwardPass(batchInputs, true);
         await this.totalBatchLossBuffer.write(new Uint32Array([0]));
-        const batchLoss = props.progressCallback ? (await this.lossPass()) / LOSS_MULTIPLIER : 0;
-        epochLoss += batchLoss / (numSamples / this.trainingBatchSize);
+        // lossPass returns the sum of per-sample losses over the (padded) batch.
+        const batchLossSum = trackLoss ? (await this.lossPass()) / LOSS_MULTIPLIER : 0;
+        epochLoss += batchLossSum / this.trainingBatchSize;
+        batchesProcessed++;
         await this.backwardPass(learningRate);
       }
-      props.progressCallback?.(epoch, epochLoss);
+
+      const meanLoss = batchesProcessed > 0 ? epochLoss / batchesProcessed : 0;
+      props.progressCallback?.(epoch, meanLoss);
+
+      if (patience !== undefined) {
+        if (meanLoss < bestLoss - minDelta) {
+          bestLoss = meanLoss;
+          epochsWithoutImprovement = 0;
+          bestSnapshot = await this.snapshotParameters();
+        } else {
+          epochsWithoutImprovement++;
+          if (epochsWithoutImprovement >= patience) {
+            if (bestSnapshot) {
+              await this.restoreParameters(bestSnapshot);
+            }
+            break;
+          }
+        }
+      }
     }
   }
 
@@ -1474,8 +1575,7 @@ export default class NeuralNetwork {
     for (let i = 1; i < numLayers; i++) {
       const layer = this.layers[i];
       const prevLayer = this.layers[i - 1];
-      const activationType =
-        i === numLayers - 1 ? this.outputActivationType : (layer.config as any).activation ?? this.hiddenActivationType;
+      const activationType = this.getLayerActivationType(i);
 
       if (layer.type === LayerType.DENSE) {
         await this.forwardGeneticParamsBuffer.write(new Uint32Array([P, B, prevLayer.size, layer.size, activationType]));

@@ -5,7 +5,7 @@ import { GameRenderer } from './graphics';
 import { Genome, runPretraining, INPUT_H, INPUT_W, INPUT_C, OUTPUT_SIZE } from './pretraining';
 import { StatCard } from '../../components/StatCard';
 import { LossGraph } from '../../components/LossGraph';
-import { Play, Pause, RotateCcw, Save, Upload, Zap, Brain } from 'lucide-react';
+import { Play, Pause, RotateCcw, Save, Upload, Zap, Brain, Trophy, Activity } from 'lucide-react';
 
 const DB_NAME = 'AntWarfareDB';
 const STORE_NAME = 'genomes';
@@ -46,6 +46,66 @@ const loadFromDB = async (key: string): Promise<any> => {
   });
 };
 
+const AntTable: React.FC<{ 
+  title: string, 
+  ants: { id: number, fitness?: number, colony?: Colony }[], 
+  icon: React.ReactNode,
+  maxHeight?: string
+}> = ({ title, ants, icon, maxHeight = '200px' }) => (
+  <div style={{ 
+    background: '#1e293b', 
+    padding: '1rem', 
+    borderRadius: '0.5rem', 
+    border: '1px solid #334155',
+    display: 'flex',
+    flexDirection: 'column',
+    gap: '0.75rem'
+  }}>
+    <h4 style={{ 
+      fontSize: '0.875rem', 
+      fontWeight: 600, 
+      color: '#f8fafc', 
+      display: 'flex', 
+      alignItems: 'center', 
+      gap: '0.5rem' 
+    }}>
+      {icon}
+      {title}
+    </h4>
+    <div style={{ 
+      maxHeight, 
+      overflowY: 'auto',
+      fontSize: '0.75rem',
+      color: '#94a3b8'
+    }}>
+      <table style={{ width: '100%', borderCollapse: 'collapse' }}>
+        <thead>
+          <tr style={{ textAlign: 'left', borderBottom: '1px solid #334155' }}>
+            <th style={{ padding: '0.25rem 0' }}>ID</th>
+            <th style={{ padding: '0.25rem 0', textAlign: 'right' }}>Fitness</th>
+          </tr>
+        </thead>
+        <tbody>
+          {ants.map((ant, i) => (
+            <tr key={ant.id} style={{ 
+              borderBottom: i === ants.length - 1 ? 'none' : '1px solid #1e293b',
+              color: ant.colony === Colony.RED ? '#f87171' : ant.colony === Colony.BLACK ? '#60a5fa' : 'inherit'
+            }}>
+              <td style={{ padding: '0.25rem 0' }}>{ant.id.toString().slice(2, 8)}</td>
+              <td style={{ padding: '0.25rem 0', textAlign: 'right' }}>{ant.fitness?.toFixed(1) || '0.0'}</td>
+            </tr>
+          ))}
+          {ants.length === 0 && (
+            <tr>
+              <td colSpan={2} style={{ textAlign: 'center', padding: '1rem 0', fontStyle: 'italic' }}>No ants yet</td>
+            </tr>
+          )}
+        </tbody>
+      </table>
+    </div>
+  </div>
+);
+
 export const AntWarfare: React.FC = () => {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [generation, setGeneration] = useState(0);
@@ -56,6 +116,9 @@ export const AntWarfare: React.FC = () => {
   const [trainingHistory, setTrainingHistory] = useState<{ epochs: number[], losses: number[] }>({ epochs: [], losses: [] });
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [redHofDisplay, setRedHofDisplay] = useState<Genome[]>([]);
+  const [blackHofDisplay, setBlackHofDisplay] = useState<Genome[]>([]);
+  const [liveAntsDisplay, setLiveAntsDisplay] = useState<Ant[]>([]);
   
   const nnRef = useRef<NeuralNetwork | null>(null);
   const gameRef = useRef<AntWarfareGame | null>(null);
@@ -73,10 +136,14 @@ export const AntWarfare: React.FC = () => {
   const updateHallOfFame = (colony: Colony, genome: Genome) => {
     const hof = colony === Colony.RED ? redHallOfFameRef.current : blackHallOfFameRef.current;
     
-    // Check if this genome is already in the HoF (shouldn't happen with unique IDs, but good to be safe)
-    if (hof.some(g => g.id === genome.id)) return;
-
-    if (hof.length < MAX_HOF_SIZE) {
+    // Check if this genome is already in the HoF
+    const existingIndex = hof.findIndex(g => g.id === genome.id);
+    if (existingIndex !== -1) {
+      // Update if better
+      if ((genome.fitness || 0) > (hof[existingIndex].fitness || 0)) {
+        hof[existingIndex] = genome;
+      }
+    } else if (hof.length < MAX_HOF_SIZE) {
       hof.push(genome);
     } else {
       // Replace the weakest if this one is better
@@ -112,9 +179,10 @@ export const AntWarfare: React.FC = () => {
             { type: LayerType.CONV2D, filters: 16, kernelSize: 3, activation: ActivationType.RELU },
             { type: LayerType.FLATTEN },
             { type: LayerType.DENSE, size: 64, activation: ActivationType.RELU },
-            { type: LayerType.DENSE, size: OUTPUT_SIZE, activation: ActivationType.SIGMOID },
+            { type: LayerType.DENSE, size: OUTPUT_SIZE, activation: ActivationType.SOFTMAX },
           ],
-          trainingBatchSize: 1,
+          outputActivationType: ActivationType.SOFTMAX,
+          trainingBatchSize: 16,
           testingBatchSize: 1,
         });
         await nn.initialize("xavier");
@@ -189,14 +257,30 @@ export const AntWarfare: React.FC = () => {
   const createGenomeFromBest = (ant: Ant): Genome => {
     const colony = ant.colony;
     const hof = colony === Colony.RED ? redHallOfFameRef.current : blackHallOfFameRef.current;
+    const bestEver = colony === Colony.RED ? bestRedGenomeRef.current : bestBlackGenomeRef.current;
     
     let parentGenome: Genome | null = null;
 
-    if (hof.length > 0) {
-      // Pick a random one from the Hall of Fame for diversity
-      parentGenome = hof[Math.floor(Math.random() * hof.length)];
-    } else {
-      // Fallback to living ants if HoF is empty
+    // 1. High chance to inherit from the current best living ant (bestEver)
+    if (bestEver && Math.random() < 0.4) {
+      parentGenome = bestEver;
+    }
+
+    // 2. Pick from Hall of Fame with weighted selection
+    if (!parentGenome && hof.length > 0) {
+      // Weighted selection favoring top of the list (since it's sorted descending)
+      const r = Math.random();
+      if (r < 0.5) {
+        parentGenome = hof[0]; // 50% chance for #1
+      } else if (r < 0.8 && hof.length > 1) {
+        parentGenome = hof[Math.floor(Math.random() * Math.min(3, hof.length))]; // 30% chance for top 3
+      } else {
+        parentGenome = hof[Math.floor(Math.random() * hof.length)]; // 20% chance for any
+      }
+    }
+
+    // 3. Fallback to living ants if we still don't have a parent
+    if (!parentGenome) {
       const game = gameRef.current!;
       const living = game.ants.filter(a => a.colony === colony && !a.isDead && a.id !== ant.id);
       
@@ -212,10 +296,9 @@ export const AntWarfare: React.FC = () => {
       }
     }
 
-    // Final fallbacks
+    // 4. Final fallback to bestEver if still null
     if (!parentGenome) {
-      const bestEver = colony === Colony.RED ? bestRedGenomeRef.current : bestBlackGenomeRef.current;
-      if (bestEver) parentGenome = bestEver;
+      parentGenome = bestEver;
     }
 
     if (parentGenome) {
@@ -230,7 +313,7 @@ export const AntWarfare: React.FC = () => {
     const weights = g.weights.map(w => w ? new Float32Array(w) : null as any);
     const biases = g.biases.map(b => b ? new Float32Array(b) : null as any);
     
-    const strength = 0.1;
+    const strength = 0.02;
     for (let l = 1; l < weights.length; l++) {
       if (weights[l]) {
         for (let i = 0; i < weights[l].length; i++) {
@@ -267,7 +350,6 @@ export const AntWarfare: React.FC = () => {
       genomes.set(ant.id, createRandomGenome(ant.id));
       // Reset attempted directions to give them a clean slate for the next stagnation check
       ant.directionsAttempted = { up: false, down: false, left: false, right: false };
-      ant.outOfBoundsAttempts = 0;
     });
 
     lastScrambleFrameRef.current[colony] = game.frameCount;
@@ -316,33 +398,21 @@ export const AntWarfare: React.FC = () => {
             const ant = aliveAnts[i];
             const output = activations!.subarray(i * OUTPUT_SIZE, (i + 1) * OUTPUT_SIZE);
             
-            // Output interpretation:
-            // 0-4: Move (Stay, Up, Down, Left, Right)
-            // 5: Drop Food
-            // 6-7: Pheromones
-            
+            // Softmax move head: 0=Stay, 1=Up, 2=Down, 3=Left, 4=Right
+            // (argmax on logits == argmax on probabilities; genetic path may skip softmax)
             let move = 0;
             let maxMoveVal = output[0];
-            let allSame = true;
-            for (let j = 1; j < 5; j++) {
-                if (Math.abs(output[j] - maxMoveVal) > 0.01) {
-                    allSame = false;
-                }
+            for (let j = 1; j < OUTPUT_SIZE; j++) {
                 if (output[j] > maxMoveVal) {
                     maxMoveVal = output[j];
                     move = j;
                 }
             }
 
-            // Tie-breaker: if all movement outputs are very similar, pick a random direction
-            if (allSame) {
-                move = Math.floor(Math.random() * 5);
-            }
-
             decisions.set(ant.id, {
                 move,
-                dropFood: output[5] > 0.5,
-                pheromones: [output[6] > 0.5, output[7] > 0.5]
+                dropFood: false,
+                pheromones: [false, false],
             });
         }
 
@@ -391,7 +461,7 @@ export const AntWarfare: React.FC = () => {
             });
         }
         
-        // Clean up genomes for dead ants
+        // Clean up genomes for dead ants and remove from game
         for (let i = game.ants.length - 1; i >= 0; i--) {
             const ant = game.ants[i];
             if (ant.isDead) {
@@ -402,6 +472,7 @@ export const AntWarfare: React.FC = () => {
                     updateHallOfFame(ant.colony, genome);
                     genomes.delete(ant.id);
                 }
+                game.ants.splice(i, 1); // Fix performance leak
             }
         }
     } else {
@@ -410,6 +481,12 @@ export const AntWarfare: React.FC = () => {
 
     setRedCount(game.ants.filter(a => a.colony === Colony.RED && !a.isDead).length);
     setBlackCount(game.ants.filter(a => a.colony === Colony.BLACK && !a.isDead).length);
+
+    if (game.frameCount % 30 === 0) {
+        setRedHofDisplay([...redHallOfFameRef.current]);
+        setBlackHofDisplay([...blackHallOfFameRef.current]);
+        setLiveAntsDisplay([...game.ants.filter(a => !a.isDead).sort((a, b) => game.getFitnessScore(b) - game.getFitnessScore(a))]);
+    }
 
     if (canvasRef.current) {
       const ctx = canvasRef.current.getContext('2d');
@@ -515,7 +592,7 @@ export const AntWarfare: React.FC = () => {
         });
       }
 
-      showStatus("Foundational instincts calibrated! Ants now crave food.");
+      showStatus("Instincts calibrated (softmax moves). Seek food, leave nest, return home.");
     } catch (err) {
       console.error("Pre-training failed:", err);
       setError("Pre-training failed: " + (err as Error).message);
@@ -532,6 +609,9 @@ export const AntWarfare: React.FC = () => {
         blackGenomesRef.current.clear();
         redHallOfFameRef.current = [];
         blackHallOfFameRef.current = [];
+        setRedHofDisplay([]);
+        setBlackHofDisplay([]);
+        setLiveAntsDisplay([]);
         bestRedGenomeRef.current = null;
         bestBlackGenomeRef.current = null;
         lastScrambleFrameRef.current = { [Colony.RED]: 0, [Colony.BLACK]: 0 };
@@ -725,6 +805,28 @@ export const AntWarfare: React.FC = () => {
           <StatCard label="Red Colony" value={redCount} />
           <StatCard label="Black Colony" value={blackCount} />
         
+          <AntTable 
+            title="Red Hall of Fame" 
+            ants={redHofDisplay.map(g => ({ id: g.id, fitness: g.fitness, colony: Colony.RED }))} 
+            icon={<Trophy size={16} color="#f87171" />} 
+          />
+
+          <AntTable 
+            title="Black Hall of Fame" 
+            ants={blackHofDisplay.map(g => ({ id: g.id, fitness: g.fitness, colony: Colony.BLACK }))} 
+            icon={<Trophy size={16} color="#60a5fa" />} 
+          />
+
+          <AntTable 
+            title="Live Ants (Sorted by Fitness)" 
+            ants={liveAntsDisplay.map(a => ({ 
+              id: a.id, 
+              fitness: gameRef.current?.getFitnessScore(a),
+              colony: a.colony
+            }))} 
+            icon={<Activity size={16} color="#38bdf8" />} 
+            maxHeight="300px"
+          />
 
           <div style={{ 
             background: '#1e293b', 

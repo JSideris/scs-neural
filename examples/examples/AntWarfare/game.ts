@@ -29,7 +29,6 @@ export interface Ant {
   foodCollected: number;
   foodReturnedHome: number;
   distanceTravelled: number;
-  outOfBoundsAttempts: number;
   directionsAttempted: { up: boolean, down: boolean, left: boolean, right: boolean };
   lastMoveDirection: { dx: number, dy: number };
   moveHistory: { dx: number, dy: number }[];
@@ -37,6 +36,11 @@ export interface Ant {
   maxHealth: number;
   isGrownUp: boolean;
   ticksBesideQueen: number;
+  age: number;
+  fitness: number;
+  maxDistanceReached: number;
+  hasFiredPheromone1: boolean;
+  hasFiredPheromone2: boolean;
 }
 
 export interface Egg {
@@ -192,10 +196,19 @@ export class AntWarfareGame {
     const startX = Math.floor(Math.random() * (this.width - size + 1));
     const startY = Math.floor(Math.random() * (this.height - size + 1));
 
-    // Check if entire area is clear (DIRT)
+    // Check if entire area is clear (DIRT) for the actual drop pattern
     let canPlace = true;
     for (let dy = 0; dy < size; dy++) {
       for (let dx = 0; dx < size; dx++) {
+        // For size==4, remove corners from the shape check as well
+        if (size === 4 && (
+          (dy === 0 && dx === 0) ||
+          (dy === 0 && dx === 3) ||
+          (dy === 3 && dx === 0) ||
+          (dy === 3 && dx === 3)
+        )) {
+          continue; // ignore corners for check
+        }
         if (this.grid[startY + dy][startX + dx] !== TileType.DIRT) {
           canPlace = false;
           break;
@@ -207,6 +220,15 @@ export class AntWarfareGame {
     if (canPlace) {
       for (let dy = 0; dy < size; dy++) {
         for (let dx = 0; dx < size; dx++) {
+          // For size==4, skip corners to create a "circle"-like 4x4
+          if (size === 4 && (
+            (dy === 0 && dx === 0) ||
+            (dy === 0 && dx === 3) ||
+            (dy === 3 && dx === 0) ||
+            (dy === 3 && dx === 3)
+          )) {
+            continue;
+          }
           this.grid[startY + dy][startX + dx] = TileType.FOOD;
         }
       }
@@ -261,6 +283,7 @@ export class AntWarfareGame {
     
     for (const ant of shuffledAnts) {
       if (ant.isDead) continue;
+      ant.age++;
 
       const decision = antDecisions.get(ant.id) || { move: 0, dropFood: false, pheromones: [] };
       
@@ -299,6 +322,7 @@ export class AntWarfareGame {
       }
 
       if (ant.ticksBesideQueen > 10) {
+        ant.fitness -= 500;
         this.convertAntToEgg(ant);
         continue;
       }
@@ -309,6 +333,42 @@ export class AntWarfareGame {
           if (decision.pheromones[c]) {
             if (ant.colony === Colony.RED) this.pheromones[ant.y][ant.x].red[c] = 1.0;
             else this.pheromones[ant.y][ant.x].black[c] = 1.0;
+
+            // One-time pheromone rewards
+            if (c === 0 && !ant.hasFiredPheromone1) {
+              ant.hasFiredPheromone1 = true;
+              // Check 7x7 view for food
+              let foodInView = 0;
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const nx = ant.x + dx;
+                  const ny = ant.y + dy;
+                  if (this.isValidPos(nx, ny) && this.grid[ny][nx] === TileType.FOOD) {
+                    foodInView++;
+                  }
+                }
+              }
+              ant.fitness += foodInView * 10.0;
+            } else if (c === 1 && !ant.hasFiredPheromone2) {
+              ant.hasFiredPheromone2 = true;
+              // Check 7x7 view for enemy ants
+              let enemyInView = false;
+              const enemyType = ant.colony === Colony.RED ? TileType.BLACK_ANT : TileType.RED_ANT;
+              for (let dy = -3; dy <= 3; dy++) {
+                for (let dx = -3; dx <= 3; dx++) {
+                  const nx = ant.x + dx;
+                  const ny = ant.y + dy;
+                  if (this.isValidPos(nx, ny) && this.grid[ny][nx] === enemyType) {
+                    enemyInView = true;
+                    break;
+                  }
+                }
+                if (enemyInView) break;
+              }
+              if (enemyInView) {
+                ant.fitness += 30.0;
+              }
+            }
           }
         }
       }
@@ -327,10 +387,45 @@ export class AntWarfareGame {
 
       // Movement & Attack
       let dx = 0, dy = 0;
-      if (decision.move === 1) { dy = -1; ant.directionsAttempted.up = true; } // Up
-      else if (decision.move === 2) { dy = 1; ant.directionsAttempted.down = true; } // Down
-      else if (decision.move === 3) { dx = -1; ant.directionsAttempted.left = true; } // Left
-      else if (decision.move === 4) { dx = 1; ant.directionsAttempted.right = true; } // Right
+      if (decision.move === 1) { // Up
+        if (!ant.directionsAttempted.up) {
+          ant.fitness += 50;
+          ant.directionsAttempted.up = true;
+        }
+        dy = -1;
+      }
+      else if (decision.move === 2) { // Down
+        if (!ant.directionsAttempted.down) {
+          ant.fitness += 50;
+          ant.directionsAttempted.down = true;
+        }
+        dy = 1;
+      }
+      else if (decision.move === 3) { // Left
+        if (!ant.directionsAttempted.left) {
+          ant.fitness += 50;
+          ant.directionsAttempted.left = true;
+        }
+        dx = -1;
+      }
+      else if (decision.move === 4) { // Right
+        if (!ant.directionsAttempted.right) {
+          ant.fitness += 50;
+          ant.directionsAttempted.right = true;
+        }
+        dx = 1;
+      }
+
+      // Update distance bonus
+      const distToQueen = this.getDistToQueen(ant);
+      if (distToQueen > ant.maxDistanceReached && ant.maxDistanceReached < 10) {
+        const newMax = Math.min(10, Math.floor(distToQueen));
+        if (newMax > Math.floor(ant.maxDistanceReached)) {
+          const distanceGained = newMax - Math.floor(ant.maxDistanceReached);
+          ant.fitness += distanceGained * 20;
+        }
+        ant.maxDistanceReached = Math.max(ant.maxDistanceReached, distToQueen);
+      }
 
       // Update move history
       ant.moveHistory.push({ dx, dy });
@@ -344,8 +439,6 @@ export class AntWarfareGame {
 
         if (this.isValidPos(targetX, targetY)) {
           const targetTile = this.grid[targetY][targetX];
-          
-          // Move to DIRT/FOOD/EGG
           if (targetTile === TileType.DIRT || targetTile === TileType.FOOD || targetTile === TileType.RED_EGG || targetTile === TileType.BLACK_EGG) {
             
             // Interaction with egg
@@ -357,6 +450,7 @@ export class AntWarfareGame {
                   // Push food to hatch
                   if (ant.foodCarried > 0) {
                     this.hatchEgg(eggIndex);
+                    ant.fitness += 10.0;
                     ant.foodCarried--;
                     ant.foodReturnedHome++;
                   }
@@ -365,6 +459,7 @@ export class AntWarfareGame {
                   if (ant.foodCarried < 5) {
                     this.grid[targetY][targetX] = TileType.DIRT;
                     this.eggs.splice(eggIndex, 1);
+                    ant.fitness += 1.0;
                     ant.foodCarried++;
                     ant.foodCollected++;
                     ant.hunger += this.FOOD_HUNGER_RESTORE / 2; // Immediate satisfaction from stealing
@@ -391,6 +486,7 @@ export class AntWarfareGame {
                 // Pick up/Eat food
                 if (this.grid[ant.y][ant.x] === TileType.FOOD) {
                   ant.foodCollected++;
+                  ant.fitness += 1.0;
                   if (ant.hunger < AntWarfareGame.MAX_HUNGER - this.FOOD_HUNGER_RESTORE) {
                     ant.hunger = Math.min(AntWarfareGame.MAX_HUNGER, ant.hunger + this.FOOD_HUNGER_RESTORE);
                   } else if (ant.foodCarried < 5) {
@@ -441,13 +537,13 @@ export class AntWarfareGame {
                 // Every 3 food = 1 egg
                 // For simplicity, we can track "queen food" or just use a counter
                 this.feedQueen(ant.colony, ant.foodCarried);
+                ant.fitness += ant.foodCarried * 10.0;
                 ant.foodReturnedHome += ant.foodCarried;
                 ant.foodCarried = 0;
             }
           }
         } else {
           // Out of bounds attempt
-          ant.outOfBoundsAttempts++;
           ant.hunger -= this.MOVE_HUNGER_COST;
         }
       } else {
@@ -506,6 +602,7 @@ export class AntWarfareGame {
 
     if (target.health <= 0) {
       attacker.kills++;
+      attacker.fitness += 30.0;
       this.killAnt(target);
 
       // Replenish hunger on kill
@@ -653,7 +750,6 @@ export class AntWarfareGame {
       foodCollected: 0,
       foodReturnedHome: 0,
       distanceTravelled: 0,
-      outOfBoundsAttempts: 0,
       directionsAttempted: { up: false, down: false, left: false, right: false },
       lastMoveDirection: randomDir,
       moveHistory: [
@@ -664,7 +760,12 @@ export class AntWarfareGame {
       bornOnRock: egg.bornOnRock,
       maxHealth: AntWarfareGame.MAX_HEALTH,
       isGrownUp: false,
-      ticksBesideQueen: 0
+      ticksBesideQueen: 0,
+      age: 0,
+      fitness: -400,
+      maxDistanceReached: 0,
+      hasFiredPheromone1: false,
+      hasFiredPheromone2: false
     };
 
     // If there was an ant already there, move them out or replace?
@@ -681,29 +782,7 @@ export class AntWarfareGame {
   public onAntHatched?: (ant: Ant) => void;
   
   public getFitnessScore(ant: Ant): number {
-    let score = (ant.kills * 100) + (ant.foodReturnedHome * 100) + (ant.foodCollected * 20);
-    
-    // Only penalize out-of-bounds attempts if no food has been collected yet.
-    // This allows for early exploration without immediate discouragement.
-    if (ant.foodCollected === 0) {
-      score -= (ant.outOfBoundsAttempts * 2);
-    }
-    
-    // Massive penalty for never moving
-    if (ant.distanceTravelled === 0) {
-      score -= 1000;
-    }
-    
-    // Directional penalty (exploration incentive)
-    const unattempted = [
-      ant.directionsAttempted.up,
-      ant.directionsAttempted.down,
-      ant.directionsAttempted.left,
-      ant.directionsAttempted.right
-    ].filter(attempted => !attempted).length;
-    
-    score -= (unattempted * 50);
-    return score;
+    return ant.fitness;
   }
 
   public getDistToQueen(ant: Ant): number {

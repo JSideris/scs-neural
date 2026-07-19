@@ -10,11 +10,38 @@ export interface Genome {
 export const INPUT_H = 7;
 export const INPUT_W = 7;
 export const INPUT_C = 23;
-export const OUTPUT_SIZE = 8;
+/** Move head only: Stay, Up, Down, Left, Right (softmax + CE). */
+export const OUTPUT_SIZE = 5;
+
+/** Matches game.ts: foodCarried / 5 */
+const FOOD_CARRIED_LEVELS = [0.2, 0.6, 1.0];
 
 export interface PretrainingScenario {
   inputActivations: Float32Array[];
   targetActivations: Float32Array[];
+}
+
+function axisMoveToward(dx: number, dy: number): number {
+  // 1=Up, 2=Down, 3=Left, 4=Right (Stay=0 unused here)
+  if (Math.abs(dx) > Math.abs(dy)) {
+    return dx > 0 ? 4 : 3;
+  }
+  if (Math.abs(dy) > Math.abs(dx)) {
+    return dy > 0 ? 2 : 1;
+  }
+  if (dx !== 0) return dx > 0 ? 4 : 3;
+  if (dy !== 0) return dy > 0 ? 2 : 1;
+  return 0;
+}
+
+function moveAwayFrom(dx: number, dy: number): number {
+  return axisMoveToward(-dx, -dy);
+}
+
+function normalizeDir(dx: number, dy: number): { dx: number; dy: number } {
+  const dist = Math.sqrt(dx * dx + dy * dy);
+  if (dist <= 0) return { dx: 0, dy: 0 };
+  return { dx: dx / dist, dy: dy / dist };
 }
 
 export function generatePretrainingScenarios(): PretrainingScenario {
@@ -23,113 +50,93 @@ export function generatePretrainingScenarios(): PretrainingScenario {
 
   const addScenario = (params: {
     foodPos?: { dx: number; dy: number };
-    rockPos?: { dx: number; dy: number };
-    forcedMove?: number;
+    foodPatchPos?: { dx: number; dy: number };
+    rockPositions?: { dx: number; dy: number }[];
+    enemyQueenPos?: { dx: number; dy: number };
+    friendlyQueenPos?: { dx: number; dy: number };
+    enemyAntPos?: { dx: number; dy: number };
+    /** Single move for softmax one-hot target. */
+    forcedMove: number;
     foodCarried?: number;
+    health?: number;
+    hunger?: number;
     queenDir?: { dx: number; dy: number };
+    colonySize?: number;
   }) => {
-    const { foodPos, rockPos, forcedMove, foodCarried = 0, queenDir = { dx: 0, dy: 0 } } = params;
+    const {
+      foodPos,
+      foodPatchPos,
+      rockPositions = [],
+      enemyQueenPos,
+      friendlyQueenPos,
+      enemyAntPos,
+      forcedMove,
+      foodCarried = 0,
+      health = 1.0,
+      hunger = 0.75,
+      queenDir = { dx: 0, dy: 0 },
+      colonySize = 0.2,
+    } = params;
+
     const inputs = new Float32Array(INPUT_H * INPUT_W * INPUT_C);
     const targets = new Float32Array(OUTPUT_SIZE);
+    const qDir = normalizeDir(queenDir.dx, queenDir.dy);
 
-    const randomHunger = 0.5 + Math.random() * 0.5; // Mostly full/healthy for pretraining
-    const randomHistory = Array.from({ length: 6 }, () => Math.floor(Math.random() * 3) - 1);
-
-    // Fill with dirt and shared scalars
     for (let gy = 0; gy < INPUT_H; gy++) {
       for (let gx = 0; gx < INPUT_W; gx++) {
         const baseIdx = (gy * INPUT_W + gx) * INPUT_C;
         inputs[baseIdx + 8] = 1.0; // Dirt
-        inputs[baseIdx + 11] = 1.0; // health
-        inputs[baseIdx + 12] = randomHunger;
+        inputs[baseIdx + 11] = health;
+        inputs[baseIdx + 12] = hunger;
         inputs[baseIdx + 13] = foodCarried;
-        inputs[baseIdx + 14] = queenDir.dx;
-        inputs[baseIdx + 15] = queenDir.dy;
-
-        for (let h = 0; h < 6; h++) {
-          inputs[baseIdx + 16 + h] = randomHistory[h];
-        }
-        inputs[baseIdx + 22] = 0.2; // Colony size
+        inputs[baseIdx + 14] = qDir.dx;
+        inputs[baseIdx + 15] = qDir.dy;
+        inputs[baseIdx + 22] = colonySize;
       }
     }
 
-    // Ant at center
     const centerIdx = (3 * INPUT_W + 3) * INPUT_C;
     inputs[centerIdx + 2] = 1.0; // Friendly Ant
-    inputs[centerIdx + 8] = 0.0; // Remove Dirt
+    inputs[centerIdx + 8] = 0.0;
 
-    // Place food
-    if (foodPos) {
-      const foodIdx = ((foodPos.dy + 3) * INPUT_W + (foodPos.dx + 3)) * INPUT_C;
-      inputs[foodIdx + 0] = 1.0;
-      inputs[foodIdx + 8] = 0.0;
-    }
-
-    // Place rock
-    if (rockPos) {
-      const rockIdx = ((rockPos.dy + 3) * INPUT_W + (rockPos.dx + 3)) * INPUT_C;
-      inputs[rockIdx + 1] = 1.0;
-      inputs[rockIdx + 8] = 0.0;
-    }
-
-    // Determine target move
-    let move = 0;
-    if (forcedMove !== undefined) {
-      move = forcedMove;
-    } else if (foodPos && foodCarried < 1.0) {
-      // Seek food if not full
-      if (Math.abs(foodPos.dx) > Math.abs(foodPos.dy)) {
-        move = foodPos.dx > 0 ? 4 : 3;
-      } else if (Math.abs(foodPos.dy) > Math.abs(foodPos.dx)) {
-        move = foodPos.dy > 0 ? 2 : 1;
+    const place = (dx: number, dy: number, channel: number) => {
+      const gx = dx + 3;
+      const gy = dy + 3;
+      if (gx >= 0 && gx < 7 && gy >= 0 && gy < 7) {
+        const idx = (gy * INPUT_W + gx) * INPUT_C;
+        inputs[idx + channel] = 1.0;
+        inputs[idx + 8] = 0.0;
       }
-    } else if (queenDir.dx !== 0 || queenDir.dy !== 0) {
-      // Seek queen if carrying food or no food in view
-      if (Math.abs(queenDir.dx) > Math.abs(queenDir.dy)) {
-        move = queenDir.dx > 0 ? 4 : 3;
-      } else {
-        move = queenDir.dy > 0 ? 2 : 1;
-      }
-    }
+    };
 
+    if (foodPos) place(foodPos.dx, foodPos.dy, 0);
+    if (foodPatchPos) {
+      place(foodPatchPos.dx, foodPatchPos.dy, 0);
+      place(foodPatchPos.dx + 1, foodPatchPos.dy, 0);
+      place(foodPatchPos.dx, foodPatchPos.dy + 1, 0);
+      place(foodPatchPos.dx + 1, foodPatchPos.dy + 1, 0);
+    }
+    for (const rock of rockPositions) {
+      place(rock.dx, rock.dy, 1);
+    }
+    if (friendlyQueenPos) {
+      // Queens are 2×2 in-game; place a 2×2 friendly queen patch when it fits.
+      place(friendlyQueenPos.dx, friendlyQueenPos.dy, 4);
+      place(friendlyQueenPos.dx + 1, friendlyQueenPos.dy, 4);
+      place(friendlyQueenPos.dx, friendlyQueenPos.dy + 1, 4);
+      place(friendlyQueenPos.dx + 1, friendlyQueenPos.dy + 1, 4);
+    }
+    if (enemyQueenPos) place(enemyQueenPos.dx, enemyQueenPos.dy, 5);
+    if (enemyAntPos) place(enemyAntPos.dx, enemyAntPos.dy, 3);
+
+    const move = Math.max(0, Math.min(4, forcedMove));
     targets[move] = 1.0;
+
     inputActivations.push(inputs);
     targetActivations.push(targets);
   };
 
-  // 1. Food Seeking Scenarios (Ant is empty, ignores random queen compass)
-  for (let dy = -3; dy <= 3; dy++) {
-    for (let dx = -3; dx <= 3; dx++) {
-      if (dx === 0 && dy === 0) continue;
-
-      const randomQueenDir = {
-        dx: Math.random() * 2 - 1,
-        dy: Math.random() * 2 - 1,
-      };
-
-      if (Math.abs(dx) === Math.abs(dy)) {
-        // Diagonal: Rock blocking one path
-        addScenario({
-          foodPos: { dx, dy },
-          rockPos: { dx: 0, dy: Math.sign(dy) },
-          forcedMove: Math.sign(dx) > 0 ? 4 : 3,
-          queenDir: randomQueenDir,
-        });
-        addScenario({
-          foodPos: { dx, dy },
-          rockPos: { dx: Math.sign(dx), dy: 0 },
-          forcedMove: Math.sign(dy) > 0 ? 2 : 1,
-          queenDir: randomQueenDir,
-        });
-      } else {
-        addScenario({ foodPos: { dx, dy }, queenDir: randomQueenDir });
-      }
-    }
-  }
-
-  // 2. Return Home Scenarios (Ant is full, follows queen compass)
-  // We'll generate scenarios for 8 directions of the queen compass
-  const directions = [
+  const cardinalQueenDirs = [
     { dx: 1, dy: 0 },
     { dx: -1, dy: 0 },
     { dx: 0, dy: 1 },
@@ -140,45 +147,225 @@ export function generatePretrainingScenarios(): PretrainingScenario {
     { dx: -0.7, dy: -0.7 },
   ];
 
-  for (const qDir of directions) {
-    // Basic return home
-    addScenario({ foodCarried: 1.0, queenDir: qDir });
+  const adjacentDirs = [
+    { dx: 0, dy: -1, sideA: 3, sideB: 4 },
+    { dx: 0, dy: 1, sideA: 3, sideB: 4 },
+    { dx: -1, dy: 0, sideA: 1, sideB: 2 },
+    { dx: 1, dy: 0, sideA: 1, sideB: 2 },
+  ];
 
-    // Return home with food in view (conflict - should still go home)
-    // Place food in opposite direction of queen
+  // -------------------------------------------------------------------------
+  // 1. Food seeking (empty)
+  // -------------------------------------------------------------------------
+  for (let dy = -3; dy <= 3; dy++) {
+    for (let dx = -3; dx <= 3; dx++) {
+      if (dx === 0 && dy === 0) continue;
+
+      const distractorQueen = cardinalQueenDirs[(Math.abs(dx) * 3 + Math.abs(dy)) % cardinalQueenDirs.length];
+
+      if (Math.abs(dx) === Math.abs(dy)) {
+        addScenario({
+          foodPos: { dx, dy },
+          rockPositions: [{ dx: 0, dy: Math.sign(dy) }],
+          forcedMove: dx > 0 ? 4 : 3,
+          queenDir: distractorQueen,
+          foodCarried: 0,
+        });
+        addScenario({
+          foodPos: { dx, dy },
+          rockPositions: [{ dx: Math.sign(dx), dy: 0 }],
+          forcedMove: dy > 0 ? 2 : 1,
+          queenDir: distractorQueen,
+          foodCarried: 0,
+        });
+      } else {
+        addScenario({
+          foodPos: { dx, dy },
+          forcedMove: axisMoveToward(dx, dy),
+          queenDir: distractorQueen,
+          foodCarried: 0,
+        });
+      }
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. 2×2 food patches
+  // -------------------------------------------------------------------------
+  const patchConfigs = [
+    { dx: 1, dy: 1 },
+    { dx: -2, dy: 1 },
+    { dx: 1, dy: -2 },
+    { dx: -2, dy: -2 },
+  ];
+  for (const patch of patchConfigs) {
     addScenario({
-      foodPos: { dx: -Math.sign(qDir.dx) * 2, dy: -Math.sign(qDir.dy) * 2 },
-      foodCarried: 1.0,
-      queenDir: qDir,
+      foodPatchPos: patch,
+      forcedMove: axisMoveToward(patch.dx + 0.5, patch.dy + 0.5),
+      foodCarried: 0,
+      queenDir: { dx: 0, dy: 0 },
     });
+  }
 
-    // Return home with rock blocking direct path
-    if (qDir.dx !== 0 && qDir.dy !== 0) {
-      // Diagonal return home with rock
+  // -------------------------------------------------------------------------
+  // 3. Return home when carrying food
+  // -------------------------------------------------------------------------
+  for (const qDir of cardinalQueenDirs) {
+    for (const carried of FOOD_CARRIED_LEVELS) {
       addScenario({
-        foodCarried: 1.0,
+        foodCarried: carried,
         queenDir: qDir,
-        rockPos: { dx: 0, dy: Math.sign(qDir.dy) },
-        forcedMove: Math.sign(qDir.dx) > 0 ? 4 : 3,
+        forcedMove: axisMoveToward(qDir.dx, qDir.dy),
       });
+
       addScenario({
-        foodCarried: 1.0,
+        foodPos: {
+          dx: qDir.dx !== 0 ? -Math.sign(qDir.dx) * 2 : 0,
+          dy: qDir.dy !== 0 ? -Math.sign(qDir.dy) * 2 : 0,
+        },
+        foodCarried: carried,
         queenDir: qDir,
-        rockPos: { dx: Math.sign(qDir.dx), dy: 0 },
-        forcedMove: Math.sign(qDir.dy) > 0 ? 2 : 1,
-      });
-    } else {
-      // Straight return home with rock in front (should try to move around? 
-      // For now, let's just teach it to not crash if possible, but the game 
-      // doesn't have a simple "around" logic without more state. 
-      // Let's at least teach it to follow compass when clear.)
-      addScenario({
-        foodCarried: 1.0,
-        queenDir: qDir,
-        rockPos: { dx: qDir.dx, dy: qDir.dy },
-        forcedMove: qDir.dx !== 0 ? (qDir.dy > 0 ? 2 : 1) : (qDir.dx > 0 ? 4 : 3), // Side step
+        forcedMove: axisMoveToward(qDir.dx, qDir.dy),
       });
     }
+
+    if (qDir.dx !== 0 && qDir.dy !== 0) {
+      addScenario({
+        foodCarried: 1.0,
+        queenDir: qDir,
+        rockPositions: [{ dx: 0, dy: Math.sign(qDir.dy) }],
+        forcedMove: qDir.dx > 0 ? 4 : 3,
+      });
+      addScenario({
+        foodCarried: 1.0,
+        queenDir: qDir,
+        rockPositions: [{ dx: Math.sign(qDir.dx), dy: 0 }],
+        forcedMove: qDir.dy > 0 ? 2 : 1,
+      });
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // 4. Leave nest when empty — compass only + friendly queen in view
+  // -------------------------------------------------------------------------
+  for (const qDir of cardinalQueenDirs) {
+    addScenario({
+      foodCarried: 0,
+      queenDir: qDir,
+      forcedMove: moveAwayFrom(qDir.dx, qDir.dy),
+    });
+  }
+
+  // Friendly 2×2 queen nearby (matches live nest FOV) — leave immediately.
+  // Top-left offsets chosen so the 2×2 patch never covers the ant at (0,0).
+  const nestOffsets = [
+    { dx: -2, dy: -2 },
+    { dx: -1, dy: -2 },
+    { dx: 0, dy: -2 },
+    { dx: -2, dy: -1 },
+    { dx: -2, dy: 0 },
+    { dx: 1, dy: -2 },
+    { dx: -2, dy: 1 },
+    { dx: 1, dy: 0 },
+    { dx: 0, dy: 1 },
+  ];
+  for (const nest of nestOffsets) {
+    const centerDx = nest.dx + 0.5;
+    const centerDy = nest.dy + 0.5;
+    addScenario({
+      friendlyQueenPos: nest,
+      foodCarried: 0,
+      queenDir: { dx: centerDx, dy: centerDy },
+      forcedMove: moveAwayFrom(centerDx, centerDy),
+    });
+    addScenario({
+      friendlyQueenPos: nest,
+      foodCarried: 0,
+      hunger: 0.4,
+      health: 0.6,
+      queenDir: { dx: centerDx, dy: centerDy },
+      forcedMove: moveAwayFrom(centerDx, centerDy),
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 5. Rock / OOB avoidance
+  // -------------------------------------------------------------------------
+  for (const dir of adjacentDirs) {
+    addScenario({
+      foodCarried: 0,
+      queenDir: { dx: -dir.dx, dy: -dir.dy },
+      rockPositions: [{ dx: dir.dx, dy: dir.dy }],
+      forcedMove: dir.sideA,
+    });
+    addScenario({
+      foodCarried: 1.0,
+      queenDir: { dx: dir.dx, dy: dir.dy },
+      rockPositions: [{ dx: dir.dx, dy: dir.dy }],
+      forcedMove: dir.sideB,
+    });
+
+    if (dir.dx !== 0) {
+      addScenario({
+        foodPos: { dx: dir.dx * 2, dy: 0 },
+        rockPositions: [{ dx: dir.dx, dy: 0 }],
+        foodCarried: 0,
+        forcedMove: 1,
+        queenDir: { dx: 0, dy: 0 },
+      });
+    } else {
+      addScenario({
+        foodPos: { dx: 0, dy: dir.dy * 2 },
+        rockPositions: [{ dx: 0, dy: dir.dy }],
+        foodCarried: 0,
+        forcedMove: 4,
+        queenDir: { dx: 0, dy: 0 },
+      });
+    }
+  }
+
+  for (const edge of [
+    { rocks: [-3, -2, -1, 0, 1, 2, 3].map((x) => ({ dx: x, dy: -3 })), avoid: 1, go: 2 },
+    { rocks: [-3, -2, -1, 0, 1, 2, 3].map((x) => ({ dx: x, dy: 3 })), avoid: 2, go: 1 },
+    { rocks: [-3, -2, -1, 0, 1, 2, 3].map((y) => ({ dx: -3, dy: y })), avoid: 3, go: 4 },
+    { rocks: [-3, -2, -1, 0, 1, 2, 3].map((y) => ({ dx: 3, dy: y })), avoid: 4, go: 3 },
+  ]) {
+    addScenario({
+      rockPositions: edge.rocks,
+      foodCarried: 0,
+      queenDir: { dx: 0, dy: 0 },
+      forcedMove: edge.go,
+    });
+    addScenario({
+      rockPositions: edge.rocks,
+      foodCarried: 1.0,
+      queenDir:
+        edge.avoid === 1 ? { dx: 0, dy: -1 }
+        : edge.avoid === 2 ? { dx: 0, dy: 1 }
+        : edge.avoid === 3 ? { dx: -1, dy: 0 }
+        : { dx: 1, dy: 0 },
+      forcedMove: edge.go,
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // 6. Flee enemies when weak; flee enemy queen when carrying food
+  // -------------------------------------------------------------------------
+  for (const dir of adjacentDirs) {
+    addScenario({
+      enemyAntPos: { dx: dir.dx, dy: dir.dy },
+      health: 0.2,
+      hunger: 0.2,
+      foodCarried: 0,
+      forcedMove: moveAwayFrom(dir.dx, dir.dy),
+      queenDir: { dx: 0, dy: 0 },
+    });
+    addScenario({
+      enemyQueenPos: { dx: dir.dx, dy: dir.dy },
+      foodCarried: 1.0,
+      forcedMove: moveAwayFrom(dir.dx, dir.dy),
+      queenDir: { dx: 0, dy: 0 },
+    });
   }
 
   return { inputActivations, targetActivations };
@@ -190,11 +377,16 @@ export async function runPretraining(
 ): Promise<Genome> {
   const { inputActivations, targetActivations } = generatePretrainingScenarios();
 
+  await nn.resetParameters("xavier");
+
   await nn.train({
     inputActivations,
     targetActivations,
-    epochs: 200,
+    // Soft ceiling — usually stops earlier via patience.
+    epochs: 2000,
     learningRate: 0.05,
+    earlyStoppingPatience: 100,
+    earlyStoppingMinDelta: 1e-4,
     progressCallback,
   });
 

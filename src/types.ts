@@ -61,7 +61,8 @@ export interface NeuralNetworkOptions {
   trainingBatchSize?: number;
   testingBatchSize?: number;
   hiddenActivationType?: ActivationType; // Default for dense/conv if not specified
-  outputActivationType?: ActivationType; // Default for last layer if not specified
+  /** Default for the last layer when that layer omits `activation`. Last-layer `activation` wins if set. */
+  outputActivationType?: ActivationType;
 }
 
 export interface TrainOptions {
@@ -70,7 +71,15 @@ export interface TrainOptions {
   learningRate?: number;
   momentum?: number;
   weightDecay?: number;
+  /** Maximum epochs (safety cap). Default 1. */
   epochs?: number;
+  /**
+   * Stop early after this many epochs without a new best loss.
+   * When set, loss is always measured each epoch. Best weights are restored on stop.
+   */
+  earlyStoppingPatience?: number;
+  /** Minimum loss improvement to count as a new best. Default 1e-4. */
+  earlyStoppingMinDelta?: number;
   progressCallback?: (epoch: number, loss: number) => void;
 }
 
