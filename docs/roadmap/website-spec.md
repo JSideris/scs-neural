@@ -80,7 +80,6 @@ However, shipping a Gearbox 2D–quality project site against **today’s** `mai
 
 - Do **not** build a React Router marketing SPA (examples app may stay React; the **marketing site** must stay plain HTML/CSS/TS like Gearbox 2D).
 - Do **not** invent APIs, optimizers, layers, or benchmark numbers.
-- Do **not** reference any orbital-mechanics / space-sim engine.
 - Do **not** ship the site until readiness prerequisites (§7) are met or explicitly waived in copy.
 
 ---
