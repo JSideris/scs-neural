@@ -32,7 +32,7 @@ However, shipping a Gearbox 2D–quality project site against **today’s** `mai
 | GA MaxPool2D | Documented and real: GA path handles Dense / Conv2D / Flatten only | `evaluatePopulation` switch; README “Limitations”; Ant Warfare omits MaxPool by design |
 | Stubbed API | `TrainOptions.momentum` / `weightDecay` unused; `returnLoss` / `targets` unused; `losses` always `null`; `loss-genetic.compute.wgsl` imported but never wired | `src/types.ts`, `evaluatePopulation` return, unused import line 10 |
 | Softmax (GA) | Genetic dense/conv shaders treat `activation_type == 4` as linear; Ant Warfare works around via argmax-on-logits | `forward-pass-genetic.compute.wgsl`, `examples/.../AntWarfare/index.tsx` comment |
-| Package hygiene | React/Chart.js in `dependencies` (library should keep them out of publish graph); stale `dist-examples/` and `.cursor/debug.log` tracked; `repository.url` uses `joshuasideris/scs-neural` while GitHub owner is `JSideris` | `package.json`, `git ls-files` |
+| Package hygiene | React / `react-dom` / `react-chartjs-2` / `react-router-dom` / `lucide-react` sit in `dependencies` (examples-only; library publish graph should keep only `simple-compute-shaders`). `chart.js` is already in `devDependencies`. `package-lock.json` root version is still `0.2.0` while `package.json` is `0.3.0` (`npm ci` needs them to match). Stale `dist-examples/` and `.cursor/debug.log` are tracked; `repository.url` uses `joshuasideris/scs-neural` while GitHub owner is `JSideris` | `package.json`, `package-lock.json`, `git ls-files` |
 | Performance claims | README claims GPU-resident training / parallel GA; true for dispatch loops, but every `train` / `evaluatePopulation` still packs and uploads host `Float32Array`s each call — no published reproducible benchmarks | `train`, `evaluatePopulation`, no `benchmarks/` |
 
 ### Targeted polish pass (exact gaps before site launch)
@@ -43,8 +43,8 @@ However, shipping a Gearbox 2D–quality project site against **today’s** `mai
 4. **Document Softmax-on-GA honestly** (and optionally add a genetic softmax pass); keep the argmax-on-logits note in examples.
 5. **MaxPool2D GA** — implement genetic max-pool forward **or** keep the hard limitation and surface it prominently on Architecture / GA docs / API Reference (already partially in README).
 6. **Minimal automated tests + CI** — at least: layer shape validation, init methods, and a CPU-side packing/shape test; GitHub Actions `npm ci` + `tsc --noEmit` + tests (WebGPU GPU tests optional / browser-gated).
-7. **Package cleanup** — move React/lucide/chart deps to `devDependencies`; stop tracking `dist-examples/` and `.cursor/debug.log`; fix `repository.url` / `bugs.url` / `homepage` to `https://github.com/JSideris/scs-neural`.
-8. **Benchmarks harness** — add reproducible WebGPU scripts the site’s `benchmarks.html` can run (see §4); do not invent numbers until measured.
+7. **Package cleanup** — move React / `react-dom` / `react-chartjs-2` / `react-router-dom` / `lucide-react` to `devDependencies` (`chart.js` is already there); bump `package-lock.json` so its root `version` matches `package.json` (`0.3.0`) before any `npm ci` workflow; stop tracking `dist-examples/` and `.cursor/debug.log`; fix `repository.url` / `bugs.url` / `homepage` to `https://github.com/JSideris/scs-neural`.
+8. **Benchmarks harness** — add reproducible WebGPU scripts the site’s `benchmarks.html` can run (see §3.4); do not invent numbers until measured.
 9. **Site framing** — badge / copy: “Experimental 0.x · WebGPU required · Chrome/Edge recommended”; never claim Adam/optimizers, Dropout, BatchNorm, or MaxPool-in-GA until they exist.
 
 ### Architectural strengths (keep and teach on the site)
@@ -241,7 +241,7 @@ Sidebar driven by `docs/structure.md` (Gearbox 2D pattern: categories + `` `file
 **Architecture (`docs/architecture.md`)**
 
 - Ping-pong: `testActivationsBufferA` / `testActivationsBufferB` for inference; per-layer `trainingDataBuffers` for train mode; error ping-pong `errorGradientsABuffer` / `errorGradientsBBuffer`.
-- Flat `Float32Array` IO — shapes are caller-defined; NHWC-style layout for Conv/Pool `[h, w, c]`.
+- Flat `Float32Array` IO — shapes are caller-defined; Conv/Pool tensors are HWC `[h, w, c]` per sample, with batch as a separate dispatch dimension.
 - Shaders live in `src/shaders/*.compute.wgsl`.
 - “GPU-resident” means layer weights/activations stay in storage buffers across dispatches within a pass; **host still uploads** batch inputs/targets/population weights each `train` / `evaluatePopulation` call — say this explicitly.
 
@@ -304,6 +304,8 @@ Document **only** real public surface from `src/index.ts`:
 - Enums: `ActivationType`, `LayerType`
 - Types: `LayerConfig` union, `NeuralNetworkOptions`, `TrainOptions`, `EvaluatePopulationOptions`
 - `InitializationMethods` — `initXavier`, `initHe`, `initUniform`, `initZero`, `randomArray`
+
+Until polish item 3 / R2 lands, document **implemented** `TrainOptions` fields only (`inputActivations`, `targetActivations`, `learningRate`, `epochs`, `earlyStoppingPatience`, `earlyStoppingMinDelta`, `progressCallback`). Omit stubbed `momentum` and `weightDecay` even though they currently appear on the type. Document implemented `EvaluatePopulationOptions` fields only (`populationSize`, `batchSize`, `weights`, `biases`, `inputs`, `returnActivations`). Omit unused `targets` and `returnLoss`; today `evaluatePopulation` always returns `losses: null`. If those APIs are implemented later, expand the page to match the updated types.
 
 Omit unpublished internals (shader fields, layout helpers).
 
@@ -403,7 +405,7 @@ Aligned with Gearbox 2D’s technical aesthetic **without** cloning Gearbox bran
 
 Mirror sibling maturity (`simple-compute-shaders` CI):
 
-1. **Library workflow** — on PR/push: `npm ci` → `npx tsc --noEmit` → `npm test` (once tests exist) → `npm run build` (lib mode).
+1. **Library workflow** — on PR/push: `npm ci` → `npx tsc --noEmit` → `npm test` (once tests exist) → `npm run build` (lib mode). `npm ci` requires `package-lock.json` root `version` to match `package.json` (today the lockfile is still `0.2.0`).
 2. **Site workflow** — `npm run site:build`; upload artifact / deploy Pages.
 3. **Optional** — Playwright smoke: homepage loads; documentation hash navigation; WebGPU benches skipped on CI agents without GPU (document skip).
 4. **Do not** commit built `dist/` / stale `dist-examples/` once site pipeline exists.
@@ -432,9 +434,9 @@ Before treating the site as “launch,” complete or consciously waive:
 | ID | Prerequisite | Blocking for |
 |----|--------------|--------------|
 | R1 | `NeuralNetwork.dispose()` + genetic re-init cleanup | Long-running showcase pages |
-| R2 | Remove or implement stubbed `momentum` / `weightDecay` / `returnLoss` | API Reference honesty |
+| R2 | Remove or implement stubbed `momentum` / `weightDecay` / `returnLoss` / `targets` | API Reference honesty |
 | R3 | Tests + CI smoke (`tsc`, unit tests, lib build) | Trust / sibling parity with SCS |
-| R4 | Package hygiene (deps, `repository.url`, untrack `dist-examples` / `.cursor/debug.log`) | npm/docs accuracy |
+| R4 | Package hygiene (move examples-only React/lucide deps out of `dependencies`; sync `package-lock.json` version with `package.json`; fix `repository.url`; untrack `dist-examples` / `.cursor/debug.log`) | npm/docs accuracy |
 | R5 | Softmax-on-GA documented (and optionally fixed) | Ant Warfare docs accuracy |
 | R6 | MaxPool2D GA: implement **or** hard-document + consider throwing if MaxPool present in `evaluatePopulation` | Avoid silent wrong answers |
 | R7 | Benchmark harness exists before publishing numeric claims | Benchmarks page |
