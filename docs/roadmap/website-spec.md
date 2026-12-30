@@ -32,7 +32,7 @@ However, shipping a Gearbox 2D–quality project site against **today’s** `mai
 | GA MaxPool2D | Documented and real: GA path handles Dense / Conv2D / Flatten only | `evaluatePopulation` switch; README “Limitations”; Ant Warfare omits MaxPool by design |
 | Stubbed API | `TrainOptions.momentum` / `weightDecay` unused; `returnLoss` / `targets` unused; `losses` always `null`; `loss-genetic.compute.wgsl` imported but never wired | `src/types.ts`, `evaluatePopulation` return, unused import line 10 |
 | Softmax (GA) | Genetic dense/conv shaders treat `activation_type == 4` as linear; Ant Warfare works around via argmax-on-logits | `forward-pass-genetic.compute.wgsl`, `examples/.../AntWarfare/index.tsx` comment |
-| Package hygiene | React / `react-dom` / `react-chartjs-2` / `react-router-dom` / `lucide-react` sit in `dependencies` (examples-only; library publish graph should keep only `simple-compute-shaders`). `chart.js` is already in `devDependencies`. `package-lock.json` root version is still `0.2.0` while `package.json` is `0.3.0` (`npm ci` needs them to match). Stale `dist-examples/` and `.cursor/debug.log` are tracked; `repository.url` uses `joshuasideris/scs-neural` while GitHub owner is `JSideris` | `package.json`, `package-lock.json`, `git ls-files` |
+| Package hygiene | React / `react-dom` / `react-chartjs-2` / `react-router-dom` / `lucide-react` sit in `dependencies` (examples-only; library publish graph should keep only `simple-compute-shaders`). `chart.js` is already in `devDependencies`. Syncing `package-lock.json` root `version` from `0.2.0` to match `package.json` `0.3.0` is R4 hygiene. Stale `dist-examples/` and `.cursor/debug.log` are tracked; `repository.url` uses `joshuasideris/scs-neural` while GitHub owner is `JSideris` | `package.json`, `package-lock.json`, `git ls-files` |
 | Performance claims | README claims GPU-resident training / parallel GA; true for dispatch loops, but every `train` / `evaluatePopulation` still packs and uploads host `Float32Array`s each call — no published reproducible benchmarks | `train`, `evaluatePopulation`, no `benchmarks/` |
 
 ### Targeted polish pass (exact gaps before site launch)
@@ -320,7 +320,7 @@ Static showcase page listing three demos (README names). Prefer lightweight canv
 
 | Demo | Source of truth | What to show | Training mode |
 |------|-----------------|--------------|---------------|
-| **Ant Warfare** | `examples/examples/AntWarfare/` | Two colonies, CNN neuroevolution (Conv2D→Flatten→Dense→Softmax head), optional supervised pretraining | `evaluatePopulation` + `train` pretrain |
+| **Ant Warfare** | `examples/examples/AntWarfare/` | Two colonies; real net is INPUT `[7,7,23]` → Conv2D 16×3 ReLU → Flatten → Dense 64 ReLU → Dense 5 (declared Softmax). GA path treats that head as linear; demo takes argmax over the returned logits. Optional supervised pretraining uses `train` (Softmax + CE) | `evaluatePopulation` + `train` pretrain |
 | **Flappy Bird GA** | `examples/examples/FlappyBird/` | Dense net population playing Flappy | `evaluatePopulation` |
 | **Color Inversion** | `examples/examples/ColorPicker.tsx` | Supervised RGB→inverted RGB | `train` + `forwardPass` |
 
@@ -405,7 +405,7 @@ Aligned with Gearbox 2D’s technical aesthetic **without** cloning Gearbox bran
 
 Mirror sibling maturity (`simple-compute-shaders` CI):
 
-1. **Library workflow** — on PR/push: `npm ci` → `npx tsc --noEmit` → `npm test` (once tests exist) → `npm run build` (lib mode). `npm ci` requires `package-lock.json` root `version` to match `package.json` (today the lockfile is still `0.2.0`).
+1. **Library workflow** — on PR/push: `npm ci` → `npx tsc --noEmit` → `npm test` (once tests exist) → `npm run build` (lib mode). Syncing `package-lock.json` root `version` to `package.json` `0.3.0` is part of R4 hygiene (today the lockfile is still `0.2.0`).
 2. **Site workflow** — `npm run site:build`; upload artifact / deploy Pages.
 3. **Optional** — Playwright smoke: homepage loads; documentation hash navigation; WebGPU benches skipped on CI agents without GPU (document skip).
 4. **Do not** commit built `dist/` / stale `dist-examples/` once site pipeline exists.
